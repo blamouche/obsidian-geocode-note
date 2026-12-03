@@ -18,12 +18,48 @@ import type { Map as MLMap, Marker as MLMarker } from "maplibre-gl";
 const OPENFREEMAP_STYLE_BRIGHT = "https://tiles.openfreemap.org/styles/bright";
 const OPENFREEMAP_STYLE_DARK = "https://tiles.openfreemap.org/styles/dark";
 
+type TileTheme = "obsidian" | "system" | "light" | "dark";
+
+// Module-level so map helpers outside the plugin class can read it.
+let currentTileTheme: TileTheme = "obsidian";
+const liveMaps = new Set<MLMap>();
+const appliedStyle = new WeakMap<MLMap, string>();
+
 function isDarkTheme(): boolean {
-	return activeDocument.body.classList.contains("theme-dark");
+	switch (currentTileTheme) {
+		case "light":
+			return false;
+		case "dark":
+			return true;
+		case "system":
+			// OS-level preference; works on macOS, Windows, Linux, iOS and Android.
+			return activeWindow.matchMedia("(prefers-color-scheme: dark)").matches;
+		default:
+			return activeDocument.body.classList.contains("theme-dark");
+	}
 }
 
 function obsidianMapStyle(): string {
 	return isDarkTheme() ? OPENFREEMAP_STYLE_DARK : OPENFREEMAP_STYLE_BRIGHT;
+}
+
+function trackMap(map: MLMap): void {
+	liveMaps.add(map);
+	appliedStyle.set(map, obsidianMapStyle());
+}
+
+function untrackMap(map: MLMap): void {
+	liveMaps.delete(map);
+}
+
+/** Re-apply the basemap style on all open maps if the effective theme changed. */
+function refreshMapStyles(): void {
+	const style = obsidianMapStyle();
+	for (const map of liveMaps) {
+		if (appliedStyle.get(map) === style) continue;
+		appliedStyle.set(map, style);
+		map.setStyle(style);
+	}
 }
 
 function buildMarkerEl(iconName: string, colorName: string): HTMLElement {
@@ -121,12 +157,14 @@ interface GeocodeNoteSettings {
 	prefillSource: PrefillSource;
 	addLocateButtonToObsidianMaps: boolean;
 	inlineMapHeight: number;
+	tileTheme: TileTheme;
 }
 
 const DEFAULT_SETTINGS: GeocodeNoteSettings = {
 	prefillSource: "none",
 	addLocateButtonToObsidianMaps: false,
 	inlineMapHeight: 240,
+	tileTheme: "obsidian",
 };
 
 const MAP_CODE_BLOCK = "geocode-map";
@@ -643,6 +681,7 @@ class GeocodeModal extends Modal {
 				attributionControl: { compact: true },
 			});
 			this.map = map;
+			trackMap(map);
 			map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
 
 			const markerEl = buildMarkerEl(this.selectedIcon, this.selectedColor);
@@ -723,6 +762,7 @@ class GeocodeModal extends Modal {
 
 	onClose() {
 		if (this.map) {
+			untrackMap(this.map);
 			this.map.remove();
 			this.map = null;
 			this.marker = null;
@@ -1106,6 +1146,7 @@ class InlineMapRenderChild extends MarkdownRenderChild {
 			attributionControl: { compact: true },
 		});
 		this.map = map;
+		trackMap(map);
 		map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
 
 		const markerEl = buildMarkerEl(this.opts.icon, this.opts.color);
@@ -1122,6 +1163,7 @@ class InlineMapRenderChild extends MarkdownRenderChild {
 
 	onunload(): void {
 		if (this.map) {
+			untrackMap(this.map);
 			this.map.remove();
 			this.map = null;
 		}
@@ -1143,6 +1185,13 @@ export default class GeocodeNotePlugin extends Plugin {
 		await this.loadSettings();
 
 		this.addSettingTab(new GeocodeSettingTab(this.app, this));
+
+		// Keep open maps in sync when Obsidian's theme or the OS appearance changes.
+		this.registerEvent(this.app.workspace.on("css-change", () => refreshMapStyles()));
+		const mql = activeWindow.matchMedia("(prefers-color-scheme: dark)");
+		const onSystemChange = () => refreshMapStyles();
+		mql.addEventListener("change", onSystemChange);
+		this.register(() => mql.removeEventListener("change", onSystemChange));
 
 		// Ribbon icon
 		this.addRibbonIcon("map-pin", "Geocode note", () => {
@@ -1202,9 +1251,12 @@ export default class GeocodeNotePlugin extends Plugin {
 	async loadSettings(): Promise<void> {
 		const saved = (await this.loadData()) as Partial<GeocodeNoteSettings> | null;
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, saved ?? {});
+		currentTileTheme = this.settings.tileTheme;
 	}
 
 	async saveSettings(): Promise<void> {
+		currentTileTheme = this.settings.tileTheme;
+		refreshMapStyles();
 		await this.saveData(this.settings);
 	}
 
@@ -1645,6 +1697,23 @@ class GeocodeSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.prefillSource)
 					.onChange(async (value) => {
 						this.plugin.settings.prefillSource = value as PrefillSource;
+						await this.plugin.saveSettings();
+					});
+			});
+
+		new Setting(containerEl)
+			.setName("Map tile theme")
+			.setDesc(
+				"Choose light or dark map tiles, or follow either the current theme or your operating system's appearance setting."
+			)
+			.addDropdown((dd) => {
+				dd.addOption("obsidian", "Match Obsidian theme")
+					.addOption("system", "Match system")
+					.addOption("light", "Light")
+					.addOption("dark", "Dark")
+					.setValue(this.plugin.settings.tileTheme)
+					.onChange(async (value) => {
+						this.plugin.settings.tileTheme = value as TileTheme;
 						await this.plugin.saveSettings();
 					});
 			});
